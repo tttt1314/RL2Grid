@@ -1,0 +1,7 @@
+# Strategy 2 Batch A: Idle-heuristic track (PPO_I vs Orig LagrPPO C2 I vs Stabilized O5 C2 I @ 500k, n_steps=400)
+# plus Vanilla Orig LagrPPO C2 (3M) to complete the 2x2 ablation matrix on strict 70/15/15 split (seed=0).
+# Usage on VM (~/queue/queue_args): --jobs tools/queue/jobs_strategy2_a.tsv --seeds 0
+S2_PPO_T_I_500k	2	--action-type topology --alg PPO --async-collect True --use-heuristic True --heuristic-type idle --chronics-split train --eval-chronics-split val --total-timesteps 500000 --eval-freq 25000 --eval-episodes 10 --eval-workers 10
+S2_ORIG_LAGRPPO_C2_I_500k	2	--action-type topology --alg LAGRPPO --async-collect True --use-heuristic True --heuristic-type idle --constraints-type 2 --cost-threshold 0 --n-steps 400 --chronics-split train --eval-chronics-split val --total-timesteps 500000 --eval-freq 25000 --eval-episodes 10 --eval-workers 10
+S2_O5_LAGRPPO_C2_I_500k	2	--action-type topology --alg LAGRPPO --async-collect True --use-heuristic True --heuristic-type idle --constraints-type 2 --cost-threshold 0 --norm-cost-adv True --clip-cost-surr True --target-kl 0.02 --n-steps 400 --chronics-split train --eval-chronics-split val --total-timesteps 500000 --eval-freq 25000 --eval-episodes 10 --eval-workers 10
+S2_ORIG_LAGRPPO_C2_V_3M	2	--action-type topology --alg LAGRPPO --async-collect True --constraints-type 2 --cost-threshold 0 --chronics-split train --eval-chronics-split val --total-timesteps 3000000 --eval-freq 100000 --eval-episodes 10 --eval-workers 10

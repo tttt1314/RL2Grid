@@ -71,8 +71,13 @@ def _warmup_obs_rms(run_args, model, warmup_steps: int, warmup_split: str, seed:
         w_env.close()
 
 
-def compute_safe_metrics(survs: np.ndarray, raw_overloads: np.ndarray, max_steps: float) -> dict[str, float]:
-    """Compute survival, full-horizon compliance, tail-risk (p10/CVaR10), and raw violation-rate metrics."""
+def compute_safe_metrics(
+    survs: np.ndarray,
+    raw_overloads: np.ndarray,
+    max_steps: float,
+    extras: list[dict] | None = None,
+) -> dict[str, float]:
+    """Compute survival, full-horizon compliance, tail-risk (p10/CVaR10), and operational safety metrics."""
     n = int(len(survs))
     mean_s = float(np.mean(survs)) if n > 0 else 0.0
     std_s = float(np.std(survs, ddof=1)) if n > 1 else 0.0
@@ -85,11 +90,15 @@ def compute_safe_metrics(survs: np.ndarray, raw_overloads: np.ndarray, max_steps
     fail_rate = 1.0 - full_rate
     mean_raw_cost = float(np.mean(raw_overloads)) if len(raw_overloads) > 0 else 0.0
     max_raw_cost = float(np.max(raw_overloads)) if len(raw_overloads) > 0 else 0.0
-    total_steps = float(np.sum(survs * max_steps))
+    total_steps = (
+        float(sum(e["phys_steps"] for e in extras))
+        if extras
+        else float(np.sum(survs * max_steps))
+    )
     viol_per_1k = float(1000.0 * np.sum(raw_overloads) / max(1.0, total_steps))
     min_s = float(np.min(survs)) if n > 0 else 0.0
     max_s = float(np.max(survs)) if n > 0 else 0.0
-    return {
+    out = {
         "n": n,
         "mean_s": mean_s,
         "std_s": std_s,
@@ -106,6 +115,15 @@ def compute_safe_metrics(survs: np.ndarray, raw_overloads: np.ndarray, max_steps
         "min_s": min_s,
         "max_s": max_s,
     }
+    if extras:
+        tot_agent = int(sum(e["n_agent_steps"] for e in extras))
+        tot_switches = int(sum(e["n_switches"] for e in extras))
+        tot_infer_s = float(sum(e["infer_time_s"] for e in extras))
+        out["switches_per_1k"] = float(1000.0 * tot_switches / max(1.0, total_steps))
+        out["agent_steps_per_1k"] = float(1000.0 * tot_agent / max(1.0, total_steps))
+        out["mean_switches"] = float(np.mean([e["n_switches"] for e in extras]))
+        out["infer_ms_per_step"] = float(1000.0 * tot_infer_s / max(1, tot_agent))
+    return out
 
 
 def main() -> None:
@@ -166,13 +184,14 @@ def main() -> None:
 
     pool = EvalPool(eval_args, n_workers=n_workers, n_tags=n_tags, base_idx=cli.seed)
     try:
-        results = pool.run(model, obs_rms, cli.eval_episodes, cmdp=True)
+        results = pool.run(model, obs_rms, cli.eval_episodes, cmdp=True, return_extra=True)
     finally:
         pool.close()
 
     survs = np.array([r[0] for r in results], dtype=float)
     raw_overloads = np.array([r[2] for r in results], dtype=float)
-    metrics = compute_safe_metrics(survs, raw_overloads, max_steps)
+    extras = [r[3] for r in results]
+    metrics = compute_safe_metrics(survs, raw_overloads, max_steps, extras=extras)
     dt = time.time() - t0
     print(
         f"CKPT={cli.ckpt.name} | alg={alg} | split={cli.chronics_split} | obs_rms={rms_src} | "
@@ -180,7 +199,10 @@ def main() -> None:
         f"(std={metrics['std_s']:.4f}, median={metrics['median_s']:.4f}, p10={metrics['p10_s']:.4f}, "
         f"cvar10={metrics['cvar10']:.4f}, full_rate={metrics['full_rate']:.3f}) | "
         f"raw_overload={metrics['mean_raw_cost']:.2f} (max={metrics['max_raw_cost']:.1f}) | "
-        f"viol_per_1k={metrics['viol_per_1k']:.3f} | time={dt:.1f}s"
+        f"viol_per_1k={metrics['viol_per_1k']:.3f} | "
+        f"switches_per_1k={metrics['switches_per_1k']:.3f} | "
+        f"agent_steps_per_1k={metrics['agent_steps_per_1k']:.2f} | "
+        f"infer_ms={metrics['infer_ms_per_step']:.3f} | time={dt:.1f}s"
     )
 
     if cli.json_out is not None:
@@ -195,6 +217,7 @@ def main() -> None:
             "metrics": metrics,
             "survs": survs.tolist(),
             "raw_overloads": raw_overloads.tolist(),
+            "extras": extras,
         }
         cli.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 

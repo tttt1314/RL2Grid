@@ -1,4 +1,5 @@
 import io
+import time
 from collections import deque
 from copy import deepcopy
 
@@ -11,21 +12,53 @@ import multiprocessing as mp
 from multiprocessing.connection import wait as mp_wait
 
 
-def _eval_episode(env, model, obs_rms, use_heuristic: bool, n_tags: int, max_steps: int, cmdp: bool):
+def _is_switching_action(env, action) -> bool:
+    """Return True if gym action changes grid topology/dispatch (False for do-nothing)."""
+    if hasattr(env.action_space, "from_gym"):
+        return bool(env.action_space.from_gym(action).as_dict())
+    return bool(np.any(np.asarray(action) != 0))
+
+
+def _eval_episode(
+    env,
+    model,
+    obs_rms,
+    use_heuristic: bool,
+    n_tags: int,
+    max_steps: int,
+    cmdp: bool,
+    return_extra: bool = False,
+):
     """One deterministic evaluation episode; same bookkeeping as Evaluator.evaluate."""
     if obs_rms is not None: env.obs_rms = deepcopy(obs_rms)
     obs, info = env.reset()
-    ep_rewards, ep_cost = np.zeros(n_tags), 0.
+    ep_rewards = np.zeros(n_tags)
+    ep_cost = float(info.get('reset_raw_cost', 0.0)) if cmdp else 0.0
+    n_agent_steps, n_switches, infer_time_s = 0, 0, 0.0
     if use_heuristic: ep_rewards += list(info['rewards'].values())
     while True:
+        t0 = time.perf_counter()
         with th.no_grad():
             action = model.get_eval_action(th.tensor(obs, dtype=th.float)).detach().cpu().numpy()
+        infer_time_s += time.perf_counter() - t0
+        n_agent_steps += 1
+        if return_extra and _is_switching_action(env, action):
+            n_switches += 1
         obs, _, _, _, info = env.step(action)
         if use_heuristic: ep_rewards = np.array(list(info['rewards'].values()), dtype=float)  # already cumulative
         else: ep_rewards += list(info['rewards'].values())
         if cmdp: ep_cost += info['cost']
         if "episode" in info:
-            return env.init_env.nb_time_step / max_steps, ep_rewards, ep_cost
+            surv = env.init_env.nb_time_step / max_steps
+            if return_extra:
+                extra = {
+                    "n_agent_steps": n_agent_steps,
+                    "n_switches": n_switches,
+                    "infer_time_s": infer_time_s,
+                    "phys_steps": int(env.init_env.nb_time_step),
+                }
+                return surv, ep_rewards, ep_cost, extra
+            return surv, ep_rewards, ep_cost
 
 
 def _eval_worker(remote, parent_remote, args, idx: int, n_tags: int) -> None:
@@ -39,10 +72,16 @@ def _eval_worker(remote, parent_remote, args, idx: int, n_tags: int) -> None:
         while True:
             cmd, data = remote.recv()
             if cmd == "close": break
-            model_bytes, obs_rms, n_ep, cmdp = data
+            if len(data) == 5:
+                model_bytes, obs_rms, n_ep, cmdp, return_extra = data
+            else:
+                model_bytes, obs_rms, n_ep, cmdp = data
+                return_extra = False
             model = th.load(io.BytesIO(model_bytes), weights_only=False)
-            remote.send(("ok", [_eval_episode(env, model, obs_rms, args.use_heuristic, n_tags, max_steps, cmdp)
-                                for _ in range(n_ep)]))
+            remote.send(("ok", [
+                _eval_episode(env, model, obs_rms, args.use_heuristic, n_tags, max_steps, cmdp, return_extra=return_extra)
+                for _ in range(n_ep)
+            ]))
     except (KeyboardInterrupt, EOFError):
         pass
     except Exception:
@@ -69,7 +108,7 @@ class EvalPool:
         if status == "error": raise RuntimeError(f"eval worker crashed:\n{payload}")
         return payload
 
-    def run(self, model, obs_rms, n_episodes: int, cmdp: bool) -> list:
+    def run(self, model, obs_rms, n_episodes: int, cmdp: bool, return_extra: bool = False) -> list:
         n = len(self.remotes)
         split = [n_episodes // n + (1 if i < n_episodes % n else 0) for i in range(n)]
         # Send the policy as plain bytes. Pickling a module/tensors directly through the pipe uses torch's
@@ -80,7 +119,9 @@ class EvalPool:
         model_bytes = buf.getvalue()
         busy = []
         for r, k in zip(self.remotes, split):
-            if k: r.send(("run", (model_bytes, obs_rms, k, cmdp))); busy.append(r)
+            if k:
+                r.send(("run", (model_bytes, obs_rms, k, cmdp, return_extra)))
+                busy.append(r)
         out = []
         for r in busy: out += self._check(r.recv())
         return out
@@ -224,9 +265,9 @@ class CMDPEvaluator(Evaluator):
         ep_returns: Deque[float] = deque(maxlen=eval_ep)  # Queue to store returns of episodes
         ep_cost_returns: Deque[float] = deque(maxlen=eval_ep)  # Queue to store cost returns of episodes
         ep_rewards = np.zeros(len(self.reward_tags))
-        ep_costs = 0
 
         obs, info = self._reset()
+        ep_costs = float(info.get('reset_raw_cost', 0.0))
 
         if self.use_heuristic: ep_rewards += list(info['rewards'].values())
 
@@ -245,9 +286,10 @@ class CMDPEvaluator(Evaluator):
                 ep_returns.append(ep_rewards)
                 ep_cost_returns.append(ep_costs)
 
-                obs, _ = self._reset()
+                obs, info = self._reset()
                 ep_rewards = np.zeros(len(self.reward_tags))
-                ep_costs = 0
+                if self.use_heuristic: ep_rewards += list(info['rewards'].values())
+                ep_costs = float(info.get('reset_raw_cost', 0.0))
 
         # Calculate average survival rate and return over the evaluated episodes
         avg_survival = sum(ep_survivals)/eval_ep

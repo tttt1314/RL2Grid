@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from common.imports import *
+from env.cmdp import compute_physical_overload_cost
 
 RHO_SAFETY_THRESHOLD = 0.95
 
@@ -26,6 +27,8 @@ class GridOp(gym.Wrapper, ABC):
         self.eval_env = eval_env
         self.gamma = gamma
         self.n_rewards = 1
+        self._last_heuristic_raw_overload = 0.0
+        self._last_heuristic_phys_steps = 0
 
     def set_n_rewards(self, n_rewards: int):
         """
@@ -62,11 +65,15 @@ class GridOp(gym.Wrapper, ABC):
         heuristic_step = 1
         done, info = False, {}
         heuristic_reward = 0.
+        heuristic_raw_ovl = 0.0
+        heuristic_phys_steps = 0
         while use_heuristic:
             g2o_actions = self._get_heuristic_actions()
             if not g2o_actions: break
             for g2o_act in g2o_actions:
                 _, reward, done, info = self.init_env.step(g2o_act)
+                heuristic_raw_ovl += compute_physical_overload_cost(self.init_env, done, info)
+                heuristic_phys_steps += 1
                 self.ep_reward += self.gamma**heuristic_step * reward    # Cumulate discounted episode reward over heuristic steps
                 heuristic_reward += self.gamma**heuristic_step * reward
                 heuristic_step += 1
@@ -77,6 +84,8 @@ class GridOp(gym.Wrapper, ABC):
                     use_heuristic = False
                     break
 
+        self._last_heuristic_raw_overload = float(heuristic_raw_ovl)
+        self._last_heuristic_phys_steps = int(heuristic_phys_steps)
         return heuristic_reward, done, info
 
     def step(self, gym_action: Union[int, List[float]]) -> Tuple[np.ndarray, float, bool, bool, Dict]:
@@ -89,16 +98,22 @@ class GridOp(gym.Wrapper, ABC):
             A tuple containing the observation, reward, done flag, truncation flag, and additional info.
         """
         _, reward, done, info = self.init_env.step(self.action_space.from_gym(gym_action))
+        step_raw_ovl = compute_physical_overload_cost(self.init_env, done, info)
+        step_phys = 1
         self.ep_reward += reward
         if self.eval_env: self.ep_rewards += list(info['rewards'].values())
 
         if not done and not self._risk_overflow:
             heuristic_reward, done, info = self.apply_actions()
             reward += heuristic_reward
+            step_raw_ovl += self._last_heuristic_raw_overload
+            step_phys += self._last_heuristic_phys_steps
 
         if done: info['episode'] = {'l': [self.init_env.nb_time_step], 'r': [self.ep_reward]}    # Replace the use of RecordEpisodeStatistics
 
         if self.eval_env: info['rewards'] = dict(zip(info['rewards'].keys(), self.ep_rewards))
+        info['heuristic_raw_overload'] = float(step_raw_ovl)
+        info['heuristic_phys_steps'] = int(step_phys)
 
         return (
             self.observation_space.to_gym(self._obs), 
@@ -118,14 +133,23 @@ class GridOp(gym.Wrapper, ABC):
             A tuple containing the initial observation and additional info.
         """
         done = True     # It could happen that an episode ends in the reset step
+        reset_raw_ovl = 0.0
+        reset_phys = 0
         while done:     # Without this it would not reset and crash on the env.step(...)
             _, info = super().reset(**kwargs)  # Reset the underlying scenario
             self.ep_reward = 0.
             self.ep_rewards = np.zeros(self.n_rewards)
             done = False
-            if not self._risk_overflow: _, done, info = self.apply_actions()
+            reset_raw_ovl = 0.0
+            reset_phys = 0
+            if not self._risk_overflow:
+                _, done, info = self.apply_actions()
+                reset_raw_ovl = self._last_heuristic_raw_overload
+                reset_phys = self._last_heuristic_phys_steps
 
         if self.eval_env: info['rewards'] = dict(zip(info.get('rewards', range(self.n_rewards)), self.ep_rewards))
+        info['heuristic_raw_overload'] = float(reset_raw_ovl)
+        info['heuristic_phys_steps'] = int(reset_phys)
 
         return self.observation_space.to_gym(self._obs), info
 
